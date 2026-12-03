@@ -219,6 +219,14 @@ parse in Rocq. *)"
    DECLARATION context introduces (uninterpreted sorts/functions and\n\
    datatype selectors). Nothing else may appear. *)\n",
     );
+    if need_r {
+        out.push_str(
+            "(* EXCEPT, because this file imports `Reals`:\n\
+   the axioms Stdlib's `Reals` is built on (e.g. `ClassicalDedekindReals.sig_forall_dec`,\n\
+   `functional_extensionality_dep`) are also listed. They are Stdlib's,\n\
+   not adsmt's. *)\n",
+        );
+    }
     out.push_str("Print Assumptions AdsmtCert.result.\n");
     Ok(out)
 }
@@ -653,25 +661,32 @@ fn render_term(t: &Term) -> String {
     if let Some((head, args)) = adsmt_cert::prover_emit::common::strip_app_head(t) {
         match (head.as_str(), args.len()) {
             ("<", 2) => {
-                return format!("({} < {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} < {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
             }
             ("<=", 2) => {
-                return format!("({} <= {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} <= {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
             }
             (">", 2) => {
-                return format!("({} > {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} > {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
             }
             (">=", 2) => {
-                return format!("({} >= {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} >= {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
             }
             ("+", 2) => {
-                return format!("({} + {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} + {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
             }
             ("-", 2) => {
-                return format!("({} - {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} - {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
             }
             ("*", 2) => {
-                return format!("({} * {})", render_term(&args[0]), render_term(&args[1]))
+                return format!("({} * {}){}", render_term(&args[0]), render_term(&args[1]), real_scope(&args[0]))
+            }
+            // The `Int → Real` coercion (SMT-LIB `to_real`; adsmt's lu-kb
+            // `int2real`/`nat2real`/`wnat2real` all lower to it): Stdlib's
+            // `IZR`. Its argument is delimited `%Z` because the comparison
+            // around it is in `R_scope`.
+            ("to_real", 1) if is_int_to_real(t, &args[0]) => {
+                return format!("(IZR ({})%Z)", render_term(&args[0]))
             }
             ("not", 1) => return format!("(~ {})", render_term(&args[0])),
             ("and", 2) => {
@@ -705,6 +720,14 @@ fn render_term(t: &Term) -> String {
             _ => {}
         }
     }
+    // An arithmetic literal, delimited to its own scope: adsmt spells an
+    // `Int` one `int:k` (or `k`) and a `Real` one `1.5` (or `real:1.5`).
+    // `int:1` does not parse, and with `Z_scope` open a bare `1.0` does not
+    // either.
+    if let Some((sort, text)) = numeral(t) {
+        let key = if sort == "Real" { "R" } else { "Z" };
+        return if text.starts_with('-') { format!("({text})%{key}") } else { format!("{text}%{key}") };
+    }
     // rc.10 (verus-fork R1) reshaped `Term` from an enum to
     // `Term(Arc<TermInner>)`; pattern-match through `kind()`
     // against `TermInner::*` (the bare `Term::App` etc. are now
@@ -736,6 +759,69 @@ fn render_term(t: &Term) -> String {
             render_type(&v.ty),
             render_term(body),
         ),
+    }
+}
+
+/// `%R` when `operand` is a `Real`: the file opens `Z_scope`, so a `Real`
+/// comparison or arithmetic operator must name its scope or Rocq reads it
+/// as the `Z` one.
+fn real_scope(operand: &Term) -> &'static str {
+    if operand.type_of().to_string() == "Real" { "%R" } else { "" }
+}
+
+/// `head args[0]` is the `Int → Real` coercion: the constant is `to_real`,
+/// its argument is an `Int` and the application is a `Real`. A `to_real` at
+/// any other type is not the coercion and is reported as unmapped. Mirrors
+/// `adsmt_cert::lean_emit`.
+fn is_int_to_real(app: &Term, arg: &Term) -> bool {
+    arg.type_of().to_string() == "Int" && app.type_of().to_string() == "Real"
+}
+
+/// An arithmetic literal `t`, as `(sort, signed decimal text)`: an `Int`
+/// constant spelled `int:k` or `k`, or a `Real` constant spelled `d`, `d.f`
+/// or with a `real:` prefix. The sort comes from the constant's TYPE.
+/// Mirrors `adsmt_cert::lean_emit`.
+fn numeral(t: &Term) -> Option<(&'static str, String)> {
+    let TermInner::Const(c) = t.kind() else { return None };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (sort, body) = match t.type_of().to_string().as_str() {
+        "Int" => ("Int", c.name.strip_prefix("int:").unwrap_or(&c.name)),
+        "Real" => ("Real", c.name.strip_prefix("real:").unwrap_or(&c.name)),
+        _ => return None,
+    };
+    let magnitude = body.strip_prefix('-').unwrap_or(body);
+    let ok = match (sort, magnitude.split_once('.')) {
+        ("Real", Some((i, f))) => digits(i) && digits(f),
+        _ => digits(magnitude),
+    };
+    ok.then(|| (sort, body.to_owned()))
+}
+
+/// Every leaf sort name a term's variables and constants are typed over.
+fn note_term_sorts(t: &Term, note: &mut dyn FnMut(&str)) {
+    fn ty_sorts(ty: &adsmt_core::Type, note: &mut dyn FnMut(&str)) {
+        use adsmt_core::Type as T;
+        if let Some((d, c)) = ty.dest_fun() {
+            ty_sorts(&d, note);
+            ty_sorts(&c, note);
+        } else if let T::App(f, a) = ty {
+            ty_sorts(f, note);
+            ty_sorts(a, note);
+        } else {
+            note(&ty.to_string());
+        }
+    }
+    match t.kind() {
+        TermInner::Var(v) => ty_sorts(&v.ty, note),
+        TermInner::Const(_) => ty_sorts(&t.type_of(), note),
+        TermInner::App(f, x) => {
+            note_term_sorts(f, note);
+            note_term_sorts(x, note);
+        }
+        TermInner::Lam(v, b) => {
+            ty_sorts(&v.ty, note);
+            note_term_sorts(b, note);
+        }
     }
 }
 
@@ -817,6 +903,20 @@ fn numeric_imports(cert: &Certificate) -> (bool, bool) {
         if ty.contains('R') {
             r = true;
         }
+    }
+    // The terms themselves: `to_real n` with `n : Int` mentions `Real` only
+    // through the cast's type and the literal it is compared with — no free
+    // variable or declaration does.
+    let mut note = |s: &str| match s {
+        "Int" => z = true,
+        "Real" => r = true,
+        _ => {}
+    };
+    for step in &cert.steps {
+        for h in &step.result.hyps {
+            note_term_sorts(h, &mut note);
+        }
+        note_term_sorts(&step.result.concl, &mut note);
     }
     (z, r)
 }
@@ -1209,6 +1309,66 @@ mod tests {
         let s = result.unwrap();
         assert!(s.contains("From Stdlib Require Import Classical_Prop."));
     }
+
+    /// `(>= (to_real n) 1.0)` with `n : Int`, plus `(>= n int:1)` — the
+    /// certificate adsmt's lu-kb face now produces for
+    /// `const n: Nat / goal: nat2real(n) >= 1.0`.
+    fn to_real_cert() -> Certificate {
+        use adsmt_core::Kind;
+        let int_ = Type::const_("Int", Kind::Type);
+        let real = Type::const_("Real", Kind::Type);
+        let ge = |ty: &Type| {
+            Term::const_(
+                ">=",
+                Type::fun(ty.clone(), Type::fun(ty.clone(), Type::bool_()).unwrap()).unwrap(),
+            )
+        };
+        let n = Term::var("n", int_.clone());
+        let to_real = Term::const_("to_real", Type::fun(int_.clone(), real.clone()).unwrap());
+        let rn = Term::app(to_real, n.clone()).unwrap();
+        let real_ge = Term::app(Term::app(ge(&real), rn).unwrap(), Term::const_("1.0", real)).unwrap();
+        let int_ge = Term::app(Term::app(ge(&int_), n).unwrap(), Term::const_("int:1", int_)).unwrap();
+        let mut b = adsmt_cert::canonical::CertBuilder::default();
+        let _ = r::assume(&mut b, int_ge).unwrap();
+        let h = r::assume(&mut b, real_ge).unwrap();
+        b.snapshot(h.step())
+    }
+
+    #[test]
+    fn to_real_at_another_type_is_not_read_as_the_cast() {
+        use adsmt_core::Kind;
+        let real = Type::const_("Real", Kind::Type);
+        let f = Term::const_("to_real", Type::fun(real.clone(), real.clone()).unwrap());
+        let ge = Term::const_(
+            ">=",
+            Type::fun(real.clone(), Type::fun(real.clone(), Type::bool_()).unwrap()).unwrap(),
+        );
+        let x = Term::var("x", real.clone());
+        let t = Term::app(Term::app(ge, Term::app(f, x).unwrap()).unwrap(), Term::const_("0.5", real))
+            .unwrap();
+        let mut b = adsmt_cert::canonical::CertBuilder::default();
+        let h = r::assume(&mut b, t).unwrap();
+        let cert = b.snapshot(h.step());
+        assert_eq!(unmapped_constants(&cert), vec!["to_real".to_owned()]);
+    }
+
+    #[test]
+    fn to_real_and_numeric_literals_are_mapped_not_passed_through() {
+        let cert = to_real_cert();
+        let s = emit_rocq(&cert);
+        assert!(unmapped_constants(&cert).is_empty(), "{:?}", unmapped_constants(&cert));
+        assert!(!s.contains("UNMAPPED"), "{s}");
+        // `Z_scope` is open, so a `Real` comparison carries `%R`, the cast's
+        // argument `%Z`, and each literal its own scope.
+        assert!(s.contains("((IZR (n)%Z) >= 1.0%R)%R"), "{s}");
+        assert!(s.contains("(n >= 1%Z)"), "{s}");
+        assert!(!s.contains("int:"), "{s}");
+        assert!(s.contains("From Stdlib Require Import Reals."), "{s}");
+        // `Print Assumptions` then also lists the axioms Stdlib's `Reals` is
+        // built on; the trust-surface note must not claim "nothing else".
+        assert!(s.contains("the axioms Stdlib's `Reals` is built on"), "{s}");
+    }
+
 }
 
 /// The Rocq build declaration for the emitted file.
@@ -1235,12 +1395,22 @@ pub fn unmapped_constants(cert: &Certificate) -> Vec<String> {
         match t.kind() {
             TermInner::Const(c) => {
                 let n = c.name.as_str();
-                // Numeric literals render as themselves in every target.
-                let numeric = !n.is_empty()
-                    && n.chars().all(|ch| ch.is_ascii_digit() || ch == '-');
+                // Numeric literals: an `Int`/`Real` one renders with its sort
+                // (see [`numeral`]); a bare digit string of any other type
+                // still renders as itself.
+                let numeric = numeral(t).is_some()
+                    || (!n.is_empty() && n.chars().all(|ch| ch.is_ascii_digit() || ch == '-'));
                 if !numeric && !known.contains(&n) && !out.iter().any(|x| x == n) {
                     out.push(n.to_owned());
                 }
+            }
+            // `to_real` is mapped only where `render_term` maps it: applied
+            // to one `Int`, giving a `Real`. Anywhere else it is reported.
+            TermInner::App(f, x)
+                if matches!(f.kind(), TermInner::Const(c) if c.name == "to_real")
+                    && is_int_to_real(t, x) =>
+            {
+                walk(&x, known, out);
             }
             TermInner::App(f, x) => {
                 walk(&f, known, out);

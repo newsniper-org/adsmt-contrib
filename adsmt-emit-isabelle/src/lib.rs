@@ -140,7 +140,7 @@ parse in Isabelle/HOL. *)"
         writeln!(out, "(* {line} *)").unwrap();
     }
     out.push('\n');
-    let mut imports = String::from("Main");
+    let mut imports = base_import(cert);
     for req in cert.signature.required_imports("isabelle") {
         imports.push(' ');
         imports.push_str(req);
@@ -218,7 +218,7 @@ parse in Isabelle/HOL. *)"
         writeln!(out, "(* {line} *)").unwrap();
     }
     out.push('\n');
-    let mut imports = String::from("Main");
+    let mut imports = base_import(cert);
     for req in cert.signature.required_imports("isabelle") {
         imports.push(' ');
         imports.push_str(req);
@@ -662,6 +662,18 @@ fn render_term(t: &Term) -> String {
             ("*", 2) => {
                 return format!("({} * {})", render_term(&args[0]), render_term(&args[1]))
             }
+            // The `Int → Real` coercion (SMT-LIB `to_real`; adsmt's lu-kb
+            // `int2real`/`nat2real`/`wnat2real` all lower to it): HOL's
+            // `real_of_int` (`of_int` at `real`, from `Complex_Main`).
+            ("to_real", 1) if is_int_to_real(t, &args[0]) => {
+                let a = render_term(&args[0]);
+                let a = if matches!(args[0].kind(), TermInner::App(..) | TermInner::Lam(..)) {
+                    format!("({a})")
+                } else {
+                    a
+                };
+                return format!("(real_of_int {a})");
+            }
             ("not", 1) => return format!("(\\<not> {})", render_term(&args[0])),
             ("and", 2) => {
                 return format!(
@@ -693,6 +705,13 @@ fn render_term(t: &Term) -> String {
             }
             _ => {}
         }
+    }
+    // An arithmetic literal, ascribed its sort: adsmt spells an `Int` one
+    // `int:k` (or `k`) and a `Real` one `1.5` (or `real:1.5`). `int:1` does
+    // not parse, and an unascribed numeral leaves its type to inference.
+    if let Some((sort, text)) = numeral(t) {
+        let ty = if sort == "Real" { "real" } else { "int" };
+        return format!("({text}::{ty})");
     }
     // rc.10 (verus-fork R1) reshaped `Term` from an enum to
     // `Term(Arc<TermInner>)`; pattern-match through `kind()`
@@ -726,6 +745,68 @@ fn render_term(t: &Term) -> String {
             render_term(body),
         ),
     }
+}
+
+/// `head args[0]` is the `Int → Real` coercion: the constant is `to_real`,
+/// its argument is an `Int` and the application is a `Real`. A `to_real` at
+/// any other type is not the coercion and is reported as unmapped. Mirrors
+/// `adsmt_cert::lean_emit`.
+fn is_int_to_real(app: &Term, arg: &Term) -> bool {
+    arg.type_of().to_string() == "Int" && app.type_of().to_string() == "Real"
+}
+
+/// An arithmetic literal `t`, as `(sort, signed decimal text)`: an `Int`
+/// constant spelled `int:k` or `k`, or a `Real` constant spelled `d`, `d.f`
+/// or with a `real:` prefix. The sort comes from the constant's TYPE.
+/// Mirrors `adsmt_cert::lean_emit`.
+fn numeral(t: &Term) -> Option<(&'static str, String)> {
+    let TermInner::Const(c) = t.kind() else { return None };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (sort, body) = match t.type_of().to_string().as_str() {
+        "Int" => ("Int", c.name.strip_prefix("int:").unwrap_or(&c.name)),
+        "Real" => ("Real", c.name.strip_prefix("real:").unwrap_or(&c.name)),
+        _ => return None,
+    };
+    let magnitude = body.strip_prefix('-').unwrap_or(body);
+    let ok = match (sort, magnitude.split_once('.')) {
+        ("Real", Some((i, f))) => digits(i) && digits(f),
+        _ => digits(magnitude),
+    };
+    ok.then(|| (sort, body.to_owned()))
+}
+
+/// Whether the certificate mentions the `Real` sort — a term's variable or
+/// constant type, or the declaration context. `Main` has no `real`; such a
+/// theory imports `Complex_Main` (which is `Main` plus the reals).
+fn mentions_real(cert: &Certificate) -> bool {
+    fn ty_has_real(ty: &adsmt_core::Type) -> bool {
+        use adsmt_core::Type as T;
+        if let Some((d, c)) = ty.dest_fun() {
+            return ty_has_real(&d) || ty_has_real(&c);
+        }
+        if let T::App(f, a) = ty {
+            return ty_has_real(f) || ty_has_real(a);
+        }
+        ty.to_string() == "Real"
+    }
+    fn walk(t: &Term) -> bool {
+        match t.kind() {
+            TermInner::Var(v) => ty_has_real(&v.ty),
+            TermInner::Const(_) => ty_has_real(&t.type_of()),
+            TermInner::App(f, x) => walk(f) || walk(x),
+            TermInner::Lam(v, b) => ty_has_real(&v.ty) || walk(b),
+        }
+    }
+    let sig = &cert.signature;
+    sig.funs.iter().any(|f| f.result == "Real" || f.params.iter().any(|p| p == "Real"))
+        || sig.datatypes.iter().any(|d| d.field_sorts.iter().flatten().any(|s| s == "Real"))
+        || cert.steps.iter().any(|s| s.result.hyps.iter().any(walk) || walk(&s.result.concl))
+}
+
+/// The theory's base import: `Complex_Main` when the certificate mentions
+/// `Real`, else `Main`.
+fn base_import(cert: &Certificate) -> String {
+    String::from(if mentions_real(cert) { "Complex_Main" } else { "Main" })
 }
 
 /// Render an adsmt [`Type`] as Isabelle/HOL type syntax. adsmt
@@ -1176,6 +1257,62 @@ mod tests {
         // machinery comes from Main itself.
         assert!(s.contains("imports Main"));
     }
+
+    /// `(>= (to_real n) 1.0)` with `n : Int`, plus `(>= n int:1)` — the
+    /// certificate adsmt's lu-kb face now produces for
+    /// `const n: Nat / goal: nat2real(n) >= 1.0`.
+    fn to_real_cert() -> Certificate {
+        use adsmt_core::Kind;
+        let int_ = Type::const_("Int", Kind::Type);
+        let real = Type::const_("Real", Kind::Type);
+        let ge = |ty: &Type| {
+            Term::const_(
+                ">=",
+                Type::fun(ty.clone(), Type::fun(ty.clone(), Type::bool_()).unwrap()).unwrap(),
+            )
+        };
+        let n = Term::var("n", int_.clone());
+        let to_real = Term::const_("to_real", Type::fun(int_.clone(), real.clone()).unwrap());
+        let rn = Term::app(to_real, n.clone()).unwrap();
+        let real_ge = Term::app(Term::app(ge(&real), rn).unwrap(), Term::const_("1.0", real)).unwrap();
+        let int_ge = Term::app(Term::app(ge(&int_), n).unwrap(), Term::const_("int:1", int_)).unwrap();
+        let mut b = adsmt_cert::canonical::CertBuilder::default();
+        let _ = r::assume(&mut b, int_ge).unwrap();
+        let h = r::assume(&mut b, real_ge).unwrap();
+        b.snapshot(h.step())
+    }
+
+    #[test]
+    fn to_real_at_another_type_is_not_read_as_the_cast() {
+        use adsmt_core::Kind;
+        let real = Type::const_("Real", Kind::Type);
+        let f = Term::const_("to_real", Type::fun(real.clone(), real.clone()).unwrap());
+        let ge = Term::const_(
+            ">=",
+            Type::fun(real.clone(), Type::fun(real.clone(), Type::bool_()).unwrap()).unwrap(),
+        );
+        let x = Term::var("x", real.clone());
+        let t = Term::app(Term::app(ge, Term::app(f, x).unwrap()).unwrap(), Term::const_("0.5", real))
+            .unwrap();
+        let mut b = adsmt_cert::canonical::CertBuilder::default();
+        let h = r::assume(&mut b, t).unwrap();
+        let cert = b.snapshot(h.step());
+        assert_eq!(unmapped_constants(&cert), vec!["to_real".to_owned()]);
+    }
+
+    #[test]
+    fn to_real_and_numeric_literals_are_mapped_not_passed_through() {
+        let cert = to_real_cert();
+        let s = emit_isabelle(&cert);
+        assert!(unmapped_constants(&cert).is_empty(), "{:?}", unmapped_constants(&cert));
+        assert!(!s.contains("UNMAPPED"), "{s}");
+        assert!(s.contains("((real_of_int n) \\<ge> (1.0::real))"), "{s}");
+        assert!(s.contains("(n \\<ge> (1::int))"), "{s}");
+        assert!(!s.contains("int:"), "{s}");
+        // `Main` has no `real`; `Complex_Main` is `Main` plus the reals.
+        assert!(s.contains("imports Complex_Main"), "{s}");
+    }
+
 }
 
 /// A lemma discharged by the registered `adsmt` oracle.
@@ -1236,12 +1373,22 @@ pub fn unmapped_constants(cert: &Certificate) -> Vec<String> {
         match t.kind() {
             TermInner::Const(c) => {
                 let n = c.name.as_str();
-                // Numeric literals render as themselves in every target.
-                let numeric = !n.is_empty()
-                    && n.chars().all(|ch| ch.is_ascii_digit() || ch == '-');
+                // Numeric literals: an `Int`/`Real` one renders with its sort
+                // (see [`numeral`]); a bare digit string of any other type
+                // still renders as itself.
+                let numeric = numeral(t).is_some()
+                    || (!n.is_empty() && n.chars().all(|ch| ch.is_ascii_digit() || ch == '-'));
                 if !numeric && !known.contains(&n) && !out.iter().any(|x| x == n) {
                     out.push(n.to_owned());
                 }
+            }
+            // `to_real` is mapped only where `render_term` maps it: applied
+            // to one `Int`, giving a `Real`. Anywhere else it is reported.
+            TermInner::App(f, x)
+                if matches!(f.kind(), TermInner::Const(c) if c.name == "to_real")
+                    && is_int_to_real(t, x) =>
+            {
+                walk(&x, known, out);
             }
             TermInner::App(f, x) => {
                 walk(&f, known, out);
